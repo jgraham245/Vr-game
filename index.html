@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monkey Mines VR</title>
+<style>
+  body{margin:0;overflow:hidden;font-family:sans-serif;background:#123}
+  #info{position:fixed;top:12px;left:12px;right:12px;color:#fff;background:#0009;padding:12px;border-radius:10px}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="info"><b>Monkey Mines VR</b><br>Open this page in the Quest 2 browser and press <b>ENTER VR</b>. Push the ground with your hands to move. Squeeze the grip buttons to grab.</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- settings you can change ----------
+const SMALL_COINS = 20, BIG_COINS = 50;
+const PICKAXE_PRICE = 0, BACKPACK_PRICE = 100;
+const BACKPACK_SIZE = 15;
+const ARM_LENGTH = 1.25, JUMP_BOOST = 1.2, MAX_SPEED = 7.5;
+
+const V = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8ecbe8);
+scene.fog = new THREE.Fog(0x8ecbe8, 30, 110);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 200);
+camera.position.set(0,1.6,0);
+const rig = new THREE.Group();
+rig.position.set(0,0,8);
+rig.add(camera);
+scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445533, 1.6));
+const sun = new THREE.DirectionalLight(0xfff2d0, 1.2);
+sun.position.set(20,40,10);
+scene.add(sun);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- save ----------
+let save = {coins:0, pick:false, pack:false, ores:[], col:[6,3,1]};
+try { Object.assign(save, JSON.parse(localStorage.getItem('monkeymines')) || {}); } catch(e){}
+const persist = () => { try { localStorage.setItem('monkeymines', JSON.stringify(save)); } catch(e){} };
+const myName = 'Monkey' + Math.floor(100 + Math.random()*900);
+
+// ---------- building helpers ----------
+const mat = c => new THREE.MeshLambertMaterial({color:c});
+// painted textures so surfaces are not flat blocks of colour
+function texMat(base, rx=1, ry=1, grain='speck'){
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'), col = new THREE.Color(base);
+  g.fillStyle = '#'+col.getHexString(); g.fillRect(0,0,256,256);
+  for (let i=0;i<1400;i++){
+    const shade = col.clone().offsetHSL(0, 0, (Math.random()-0.5)*0.2);
+    g.fillStyle = '#'+shade.getHexString();
+    const x = Math.random()*256, y = Math.random()*256, a = 2+Math.random()*7;
+    if (grain==='bark') g.fillRect(x, y, 2+Math.random()*4, 14+Math.random()*30);
+    else if (grain==='plank') g.fillRect(x, y, 20+Math.random()*50, 1+Math.random()*3);
+    else g.fillRect(x, y, a, a*0.7);
+  }
+  if (grain==='plank'){ g.fillStyle = '#0006'; for (let y=0;y<256;y+=64) g.fillRect(0,y,256,4); }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx,ry);
+  return new THREE.MeshLambertMaterial({map:t});
+}
+const wood = texMat(0x8a5a30,1,1,'plank'), darkWood = texMat(0x5e3b20,1,1,'plank'),
+      rock = texMat(0x77777d,2,2), darkRock = texMat(0x55555b,6,3);
+const trunkMat = texMat(0x6e4626,3,6,'bark');
+// lumpy rounded rock shape
+function lumpy(radius, detail=2){
+  const geo = new THREE.IcosahedronGeometry(radius, detail), p = geo.attributes.position, v = V();
+  for (let i=0;i<p.count;i++){
+    v.fromBufferAttribute(p,i);
+    v.multiplyScalar(1 + 0.14*Math.sin(v.x*11/radius*0.6+v.y*7) * Math.cos(v.z*9+v.x*3));
+    p.setXYZ(i,v.x,v.y,v.z);
+  }
+  // smooth shading, so rocks and leaves don't show flat faces
+  const normals = geo.attributes.normal;
+  for (let i=0;i<p.count;i++){ v.fromBufferAttribute(p,i).normalize(); normals.setXYZ(i,v.x,v.y,v.z); }
+  return geo;
+}
+const colliders = [];   // each: fn(point, radius) -> surface normal, or null
+
+function mesh(geo, material, x=0,y=0,z=0, parent=scene){
+  const m = new THREE.Mesh(geo, material); m.position.set(x,y,z); parent.add(m); return m;
+}
+function solidBox(x,y,z,w,h,d,material){
+  mesh(new THREE.BoxGeometry(w,h,d), material, x,y,z);
+  const min = V(x-w/2,y-h/2,z-d/2), max = V(x+w/2,y+h/2,z+d/2);
+  colliders.push((p,r) => {
+    if (p.x<min.x-r||p.x>max.x+r||p.y<min.y-r||p.y>max.y+r||p.z<min.z-r||p.z>max.z+r) return null;
+    let best = 1e9, axis, val, sign;
+    for (const a of ['x','y','z']){
+      const lo = p[a]-(min[a]-r), hi = (max[a]+r)-p[a];
+      if (lo<best){best=lo;axis=a;val=min[a]-r;sign=-1;}
+      if (hi<best){best=hi;axis=a;val=max[a]+r;sign=1;}
+    }
+    p[axis] = val;
+    const n = V(); n[axis] = sign; return n;
+  });
+}
+function cylCollider(cx,cz,R,y0,y1){
+  colliders.push((p,r) => {
+    const dx=p.x-cx, dz=p.z-cz, d=Math.hypot(dx,dz);
+    if (d>R+r || p.y>y1+r || p.y<y0-r) return null;
+    const top = y1+r-p.y, side = R+r-d;
+    if (top<side){ p.y = y1+r; return V(0,1,0); }
+    const n = V(dx/(d||1),0,dz/(d||1));
+    p.x = cx+n.x*(R+r); p.z = cz+n.z*(R+r); return n;
+  });
+}
+function textPanel(w,h,x,y,z,ry=0,parent=scene){
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = Math.round(512*h/w);
+  const g = c.getContext('2d');
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const m = mesh(new THREE.PlaneGeometry(w,h), new THREE.MeshBasicMaterial({map:tex}), x,y,z, parent);
+  m.rotation.y = ry;
+  let last = '';
+  return { mesh:m, set(lines, size=44, bg='#10241a', fg='#7dffa0'){
+    const key = lines.join('|')+size+bg+fg;
+    if (key===last) return; last = key;
+    g.fillStyle = bg; g.fillRect(0,0,c.width,c.height);
+    g.fillStyle = fg; g.font = `bold ${size}px sans-serif`; g.textAlign='center'; g.textBaseline='middle';
+    lines.forEach((t,i) => g.fillText(t, c.width/2, c.height/2 + (i-(lines.length-1)/2)*size*1.2, c.width-16));
+    tex.needsUpdate = true;
+  }};
+}
+// touch buttons
+const buttons = [];
+function button(label, x,y,z, action, ry=0, size=0.09, colour='#333'){
+  const p = textPanel(size,size, x,y,z, ry);
+  p.set([label], label.length>2 ? 150 : 280, colour, '#fff');
+  const b = {pos:V(x,y,z), action, size};
+  buttons.push(b);
+  return b;
+}
+
+// ---------- ground and edge of the map ----------
+mesh(new THREE.CircleGeometry(50,64), texMat(0x3f7d35,30,30)).rotation.x = -Math.PI/2;
+colliders.push((p,r) => { if (p.y<r){ p.y=r; return V(0,1,0); } return null; });
+const edge = mesh(new THREE.CylinderGeometry(49,49,22,96,1,true), Object.assign(texMat(0x42603a,24,3),{side:THREE.BackSide}), 0,11,0);
+colliders.push((p,r) => {
+  const d = Math.hypot(p.x,p.z);
+  if (d < 49-r) return null;
+  const n = V(-p.x/d,0,-p.z/d);
+  p.x = -n.x*(49-r); p.z = -n.z*(49-r); return n;
+});
+
+// ---------- forest ----------
+const HX=-19, HZ=4, HY=6;   // tree house position and floor height
+function branchCollider(tx,tz,list){
+  colliders.push((p,r) => {
+    if (Math.abs(p.x-tx)>6 || Math.abs(p.z-tz)>6) return null;
+    let normal = null;
+    for (const b of list){
+      const d = p.clone().sub(b.a);
+      const t = THREE.MathUtils.clamp(d.dot(b.ab)/b.ab.lengthSq(), 0, 1);
+      const c = b.a.clone().addScaledVector(b.ab, t);
+      const off = p.clone().sub(c), len = off.length(), min = r + b.r*(1-0.35*t);
+      if (len<min && len>0.0001){ normal = off.divideScalar(len); p.copy(c).addScaledVector(normal, min); }
+    }
+    return normal;
+  });
+}
+{
+  let seed = 7;
+  const rnd = () => (seed = (seed*16807) % 2147483647) / 2147483647;
+  const spots = [];
+  while (spots.length < 60){
+    const x = rnd()*90-45, z = rnd()*90-45;
+    if (Math.hypot(x,z)>44 || Math.hypot(x,z)<7 || z<-23 || (Math.abs(x)<18 && z<-19) || Math.hypot(x,z-30)<13 || Math.hypot(x,z-6)<9 || Math.hypot(x-HX,z-HZ)<9) continue;
+    if (spots.some(t => Math.hypot(t.x-x,t.z-z)<4.5)) continue;
+    spots.push({x,z,h:11+rnd()*7,r:0.35+rnd()*0.3});
+  }
+  const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.7,1.1,1,14), trunkMat, spots.length);
+  const PER = 6;
+  const limbs = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.65,1,1,10), trunkMat, spots.length*PER);
+  const leaves = new THREE.InstancedMesh(lumpy(1), texMat(0x2a6b30,3,3), spots.length*(PER+5));
+  const o = new THREE.Object3D(), tint = new THREE.Color();
+  let li = 0, bi = 0;
+  const leaf = (x,y,z,sx,sy) => {
+    o.position.set(x,y,z); o.scale.set(sx,sy,sx); o.rotation.set(0,rnd()*6,0); o.updateMatrix();
+    leaves.setColorAt(li, tint.setHSL(0, 0, 0.75+rnd()*0.5));
+    leaves.setMatrixAt(li++, o.matrix);
+  };
+  spots.forEach((t,i) => {
+    o.rotation.set(0,0,0);
+    o.position.set(t.x,t.h/2,t.z); o.scale.set(t.r,t.h,t.r); o.updateMatrix(); trunks.setMatrixAt(i,o.matrix);
+    cylCollider(t.x,t.z,t.r*0.95,0,t.h);
+    const list = [], turn = rnd()*6;
+    for (let k=0;k<PER;k++){
+      // branches wind up the trunk, close enough to swing between
+      const ang = turn + k*2.2, len = 2.4+rnd()*1.6, y = 1.6 + k*1.35, br = 0.17;
+      const dir = V(Math.cos(ang), 0.12+rnd()*0.18, Math.sin(ang)).normalize();
+      const start = V(t.x,y,t.z).addScaledVector(V(Math.cos(ang),0,Math.sin(ang)), t.r*0.6);
+      const ab = dir.clone().multiplyScalar(len);
+      o.position.copy(start).addScaledVector(ab,0.5);
+      o.quaternion.setFromUnitVectors(V(0,1,0), dir); o.scale.set(br,len,br); o.updateMatrix();
+      limbs.setMatrixAt(bi++, o.matrix);
+      list.push({a:start, ab, r:br});
+      const end = start.clone().add(ab);
+      leaf(end.x, end.y+0.15, end.z, 0.55, 0.35);
+    }
+    branchCollider(t.x,t.z,list);
+    leaf(t.x, t.h, t.z, 2.6, 2);
+    for (let k=0;k<4;k++) leaf(t.x+Math.cos(k*1.6)*1.6, t.h-1+rnd()*1.8, t.z+Math.sin(k*1.6)*1.6, 1.7, 1.3);
+  });
+  scene.add(trunks, limbs, leaves);
+  // grass, bushes and stones
+  const scatter = (geo, material, count, place) => {
+    const inst = new THREE.InstancedMesh(geo, material, count);
+    for (let i=0;i<count;i++){
+      const a = rnd()*Math.PI*2, d = Math.sqrt(rnd())*47;
+      o.position.set(Math.cos(a)*d, 0, Math.sin(a)*d); o.rotation.set(0, rnd()*6, 0);
+      place();
+      if ((Math.abs(o.position.x)<12 && o.position.z<-24.5) || Math.max(Math.abs(o.position.x),Math.abs(o.position.z))<3.2) o.scale.setScalar(0);
+      o.updateMatrix(); inst.setMatrixAt(i,o.matrix);
+    }
+    scene.add(inst);
+  };
+  scatter(new THREE.ConeGeometry(0.05,0.3,5), mat(0x58a843), 1500, () => { o.position.y = 0.12; o.scale.setScalar(0.6+rnd()); });
+  scatter(lumpy(0.5,1), mat(0x2f7a33), 70, () => { o.position.y = 0.15; o.scale.set(1,0.7,1); });
+  scatter(lumpy(0.3,1), rock, 60, () => { o.position.y = 0.05; o.scale.set(1,0.6,1); });
+  scatter(new THREE.SphereGeometry(0.06,8,6), mat(0xf3d0e8), 250, () => { o.position.y = 0.1; o.scale.setScalar(1); });
+}
+
+// ---------- tree house with a ladder ----------
+{
+  // big trunk holding it up, plus corner posts
+  mesh(new THREE.CylinderGeometry(0.9,1.2,HY,16), trunkMat, HX,HY/2,HZ);
+  cylCollider(HX,HZ,1,0,HY-0.3);
+  for (const dx of [-2.8,2.8]) for (const dz of [-2.8,2.8]){
+    mesh(new THREE.CylinderGeometry(0.15,0.18,HY,10), trunkMat, HX+dx,HY/2,HZ+dz);
+    cylCollider(HX+dx,HZ+dz,0.17,0,HY-0.3);
+  }
+  solidBox(HX,HY-0.15,HZ, 6.4,0.3,6.4, wood);                    // floor
+  solidBox(HX,HY+1.5,HZ-2.6, 5,3,0.2, darkWood);                 // back wall
+  for (const dx of [-2.4,2.4]){                                  // side walls with windows
+    solidBox(HX+dx,HY+0.55,HZ-0.8, 0.2,1.1,3.8, darkWood);
+    solidBox(HX+dx,HY+2.65,HZ-0.8, 0.2,0.7,3.8, darkWood);
+    for (const dz of [-2.4,-0.8,0.9]) solidBox(HX+dx,HY+1.7,HZ+dz, 0.2,1.2,0.4, darkWood);
+  }
+  for (const dx of [-1.7,1.7]) solidBox(HX+dx,HY+1.5,HZ+1.1, 1.6,3,0.2, darkWood);  // front wall
+  solidBox(HX,HY+2.7,HZ+1.1, 1.8,0.6,0.2, darkWood);             // above the door
+  solidBox(HX,HY+3.15,HZ-0.8, 5.8,0.3,4.4, wood);                // ceiling
+  const roof = mesh(new THREE.ConeGeometry(4,2.2,4), texMat(0x8c3b2e,8,3,'plank'), HX,HY+4.4,HZ-0.8);
+  roof.rotation.y = Math.PI/4;
+  for (const dx of [-3.1,3.1]){                                  // porch railing
+    solidBox(HX+dx,HY+0.9,HZ+2.2, 0.12,0.12,2, wood);
+    for (const dz of [1.3,2.2,3.1]) mesh(new THREE.CylinderGeometry(0.06,0.06,0.9,8), wood, HX+dx,HY+0.45,HZ+dz);
+  }
+  textPanel(2,0.45, HX,HY+2.7,HZ+1.22).set(['TREE HOUSE'],70,'#3a2a1a','#ffd86b');
+  const lamp = mesh(new THREE.SphereGeometry(0.15,12,10), new THREE.MeshBasicMaterial({color:0xffd070}), HX,HY+2.8,HZ-1);
+  solidBox(HX-1.4,HY+0.3,HZ-1.8, 1.4,0.6,1, wood);               // bench
+  // ladder up to the porch
+  const LZ = HZ+3.4;
+  for (const dx of [-0.45,0.45]) mesh(new THREE.CylinderGeometry(0.07,0.07,HY+1,10), darkWood, HX+dx,(HY+1)/2,LZ);
+  for (let y=0.4;y<=HY+0.01;y+=0.4) solidBox(HX,y,LZ, 0.9,0.09,0.12, wood);
+}
+
+// ---------- square gazebo in the middle, with a back-to-back bench ----------
+{
+  solidBox(0,0.125,0, 6,0.25,6, texMat(0x9a9a96,3,3));            // concrete base
+  for (const x of [-2.7,2.7]) for (const z of [-2.7,2.7])         // four wooden pillars
+    solidBox(x,1.95,z, 0.3,3.4,0.3, darkWood);
+  for (const k of [-2.7,2.7]){                                    // beams under the roof
+    solidBox(0,3.55,k, 5.7,0.2,0.3, darkWood);
+    solidBox(k,3.55,0, 0.3,0.2,5.1, darkWood);
+  }
+  // flat roof of separate wooden panels, which you can climb on
+  const tones = [0x9a6a3a, 0x84572d, 0xa87845].map(c => texMat(c,1,4,'plank'));
+  for (let i=0;i<10;i++)
+    mesh(new THREE.BoxGeometry(0.63,0.16,6.4), tones[i%3], -2.925+i*0.65,3.73,0);
+  colliders.push((p,r) => {
+    if (Math.abs(p.x)>3.24+r || Math.abs(p.z)>3.2+r || p.y>3.81+r || p.y<3.65-r) return null;
+    if (p.y>3.73){ p.y = 3.81+r; return V(0,1,0); }
+    p.y = 3.65-r; return V(0,-1,0);
+  });
+  // double bench: two seats sharing one backrest
+  solidBox(0,0.95,0, 2.6,0.8,0.12, wood);
+  for (const z of [-0.36,0.36]) solidBox(0,0.68,z, 2.6,0.1,0.6, wood);
+  for (const x of [-1.15,1.15]) solidBox(x,0.44,0, 0.14,0.38,1.2, darkWood);
+}
+
+// ---------- the mines ----------
+solidBox(0,6,-44, 24,12,2, darkRock);
+solidBox(-12,6,-35, 2,12,18, darkRock);
+solidBox(12,6,-35, 2,12,18, darkRock);
+solidBox(0,12.5,-35, 26,1,20, darkRock);
+solidBox(-22,6,-26, 39,12,1, darkRock);
+solidBox(22,6,-26, 39,12,1, darkRock);
+solidBox(0,8,-26, 5,8,1, darkRock);
+{
+  // smooth rounded top for the entrance hole
+  const arch = new THREE.Shape();
+  arch.moveTo(-2.5,1.8); arch.lineTo(-2.5,4.01); arch.lineTo(2.5,4.01); arch.lineTo(2.5,1.8);
+  arch.absellipse(0,1.8, 2.5,2.2, 0,Math.PI, false);
+  mesh(new THREE.ExtrudeGeometry(arch,{depth:1, bevelEnabled:false, curveSegments:32}), texMat(0x55555b,0.4,0.4), 0,0,-26.5);
+}
+// rocky cave floor
+mesh(new THREE.PlaneGeometry(22,18), texMat(0x66646a,6,5), 0,0.02,-34.5).rotation.x = -Math.PI/2;
+{
+  // boulders around the entrance
+  const spots = [];
+  for (let i=0;i<=12;i++){ const a = Math.PI*i/12; spots.push([Math.cos(a)*3, 2+Math.sin(a)*2.5]); }
+  for (const x of [-3,3]) for (const y of [0.4,1.3]) spots.push([x,y]);
+  const geo = lumpy(0.7,2);
+  spots.forEach(([x,y],i) => mesh(geo, rock, x,y,-25.6).rotation.set(i,i*2,i*3));
+}
+textPanel(4,1, 0,5.8,-24.7).set(['THE MINES'],80,'#3a2a1a','#ffd86b');
+for (const x of [-7,0,7]) mesh(new THREE.SphereGeometry(0.2), new THREE.MeshBasicMaterial({color:0xffc060}), x,4,-42.8);
+
+const gold = new THREE.MeshLambertMaterial({color:0xffc61a, emissive:0x6b4a00});
+const blue = new THREE.MeshLambertMaterial({color:0x2e8bff, emissive:0x06306b});
+const nodes = [];
+[[-10,-30],[-10,-35],[-10,-40],[-5,-42],[0,-42],[5,-42],[10,-40],[10,-35],[10,-30]].forEach(([x,z],index) => {
+  const colour = index%2 ? blue : gold;
+  const g = new THREE.Group(); g.position.set(x,0.7,z); scene.add(g);
+  mesh(lumpy(0.6,2), rock, 0,0,0, g);
+  for (let i=0;i<7;i++){
+    const d = V(Math.sin(i*2.4), Math.cos(i*1.7)*0.7, Math.cos(i*2.4)).normalize().multiplyScalar(0.52);
+    mesh(new THREE.OctahedronGeometry(0.13), colour, d.x,d.y,d.z, g);
+  }
+  nodes.push({g, colour, hp:3, respawn:0, cool:0});
+});
+
+// ---------- ore pieces ----------
+const ores = [];
+function spawnOre(pos, big, colour){
+  const s = big ? 0.17 : 0.09;
+  const m = mesh(new THREE.OctahedronGeometry(s), colour);
+  m.position.copy(pos);
+  ores.push({m, big, s, vel:V((Math.random()-0.5)*2, 2, (Math.random()-0.5)*2), held:null});
+  if (ores.length>60){ const old = ores.find(o=>!o.held); scene.remove(old.m); ores.splice(ores.indexOf(old),1); }
+}
+function removeOre(o){
+  scene.remove(o.m); ores.splice(ores.indexOf(o),1);
+  hands.forEach(h => { if (h.ore===o) h.ore=null; });
+}
+
+// ---------- shredders and coin screens ----------
+const shredders = [], coinScreens = [];
+function shredder(x,y,z,ry){
+  const g = new THREE.Group(); g.position.set(x,y,z); g.rotation.y = ry; scene.add(g);
+  const red = mat(0xa83232), metal = mat(0x999999);
+  mesh(new THREE.BoxGeometry(0.9,0.55,0.9), red, 0,0.275,0, g);
+  for (const s of [-1,1]){
+    mesh(new THREE.BoxGeometry(0.9,0.25,0.08), red, 0,0.675,s*0.41, g);
+    mesh(new THREE.BoxGeometry(0.08,0.25,0.9), red, s*0.41,0.675,0, g);
+  }
+  const rollers = [-0.17,0.17].map(dz => {
+    const c = mesh(new THREE.CylinderGeometry(0.13,0.13,0.72,8), metal, 0,0.58,dz, g);
+    c.rotation.z = Math.PI/2; return c;
+  });
+  const screen = textPanel(1.2,0.7, 0,1.45,-0.45, 0, g);
+  coinScreens.push(screen);
+  shredders.push({mouth:V(x,y+0.75,z), rollers, spin:0});
+}
+shredder(5,0,-23,0);
+function coinText(){
+  const n = save.ores.length;
+  coinScreens.forEach(s => s.set(['ORE SHREDDER', 'COINS: '+save.coins, save.pack ? `BACKPACK ${n}/${BACKPACK_SIZE}` : 'Drop ores in here'], 52));
+}
+function sell(big){
+  save.coins += big ? BIG_COINS : SMALL_COINS; persist(); beep(880);
+}
+
+// ---------- shop ----------
+solidBox(-6,0.5,3, 3,1,1, darkWood);
+solidBox(-6,1.6,2.4, 3.4,2.4,0.2, wood);
+const shopScreen = textPanel(2.4,0.8, -6,2.2,2.52);
+button('BUY PICK', -6.7,1.2,3.3, () => {
+  if (save.pick) return;
+  if (save.coins>=PICKAXE_PRICE){ save.coins-=PICKAXE_PRICE; save.pick=true; persist(); beep(660); }
+  else beep(150);
+}, 0, 0.3, '#2a6');
+button('BUY BAG', -5.3,1.2,3.3, () => {
+  if (save.pack) return;
+  if (save.coins>=BACKPACK_PRICE){ save.coins-=BACKPACK_PRICE; save.pack=true; persist(); beep(660); }
+  else beep(150);
+}, 0, 0.3, '#26a');
+function shopText(){
+  shopScreen.set(['SHOP   COINS: '+save.coins,
+    'Wooden pickaxe: ' + (save.pick ? 'OWNED' : PICKAXE_PRICE || 'FREE'),
+    `Backpack (${BACKPACK_SIZE}): ` + (save.pack ? 'OWNED' : BACKPACK_PRICE)], 44);
+}
+
+// ---------- the big stump ----------
+const SX=0, SZ=30, R=5, FLOOR=12, TOP=15.5;
+const DOOR=-Math.PI/2, DOOR_HALF=0.3, LAND=0.45, TURNS=Math.PI*3, W=2.4;
+const RAMP_END = DOOR-LAND/2, RAMP_START = RAMP_END-TURNS;
+const bark = texMat(0x66421f,8,3,'bark'); bark.side = THREE.DoubleSide;
+mesh(new THREE.CylinderGeometry(R,R+0.3,FLOOR-0.02,64), bark, SX,(FLOOR-0.02)/2,SZ);
+mesh(new THREE.CircleGeometry(R,64), texMat(0xc69a5d,3,3,'plank'), SX,FLOOR,SZ).rotation.x = -Math.PI/2;
+cylCollider(SX,SZ,R,0,FLOOR);
+// angles below are atan2(z, x) around the stump
+function wallPiece(a0,a1,y0,y1){
+  // three.js cylinder angle runs from +z towards +x
+  mesh(new THREE.CylinderGeometry(R,R,y1-y0,48,1,true, Math.PI/2-a1, a1-a0), bark, SX,(y0+y1)/2,SZ);
+}
+wallPiece(DOOR+DOOR_HALF, DOOR+Math.PI*2-DOOR_HALF, FLOOR, TOP);
+wallPiece(DOOR-DOOR_HALF, DOOR+DOOR_HALF, FLOOR+2.8, TOP);
+const wrap = a => ((a % (Math.PI*2)) + Math.PI*2) % (Math.PI*2);
+colliders.push((p,r) => {
+  if (p.y<FLOOR || p.y>TOP) return null;
+  const dx=p.x-SX, dz=p.z-SZ, d=Math.hypot(dx,dz);
+  if (d<R-0.3-r || d>R+r) return null;
+  let off = wrap(Math.atan2(dz,dx)-DOOR); if (off>Math.PI) off -= Math.PI*2;
+  if (Math.abs(off)<DOOR_HALF && p.y<FLOOR+2.8-r) return null;
+  const inside = d < R-0.15, to = inside ? R-0.3-r : R+r;
+  p.x = SX+dx/d*to; p.z = SZ+dz/d*to;
+  return V(dx/d,0,dz/d).multiplyScalar(inside?-1:1);
+});
+// spiral ramp
+const rampHeight = a => Math.min(1,(a-RAMP_START)/TURNS)*FLOOR;
+{
+  const verts = [], N = 160, total = TURNS+LAND;
+  const pt = (a,rad) => [SX+Math.cos(a)*rad, rampHeight(a)+0.01, SZ+Math.sin(a)*rad];
+  for (let i=0;i<N;i++){
+    const a = RAMP_START+total*i/N, b = RAMP_START+total*(i+1)/N;
+    verts.push(...pt(a,R), ...pt(a,R+W), ...pt(b,R+W), ...pt(a,R), ...pt(b,R+W), ...pt(b,R));
+    if (i%8===0) mesh(new THREE.BoxGeometry(0.25,0.9,0.25), darkWood, ...pt(a,R+W-0.12)).position.y += 0.45;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts,3));
+  geo.computeVertexNormals();
+  mesh(geo, new THREE.MeshLambertMaterial({color:0x9a6a3a, side:THREE.DoubleSide}));
+}
+colliders.push((p,r) => {
+  const dx=p.x-SX, dz=p.z-SZ, d=Math.hypot(dx,dz);
+  if (d<R-0.1 || d>R+W+r*0.5) return null;
+  const first = wrap(Math.atan2(dz,dx)-RAMP_START);
+  for (let off=first; off<=TURNS+LAND; off+=Math.PI*2){
+    const h = rampHeight(RAMP_START+off);
+    if (p.y<h+r && p.y>h-0.45){ p.y = h+r; return V(0,1,0); }
+  }
+  return null;
+});
+textPanel(2.6,0.6, SX,FLOOR+3.3,SZ-R-0.05, Math.PI).set(['STUMP'],90,'#3a2a1a','#ffd86b');
+shredder(SX-3,FLOOR,SZ,Math.PI/2);
+
+// ---------- computer (inside the stump, faces the door) ----------
+const CZ = SZ+3.3;
+solidBox(SX,FLOOR+0.35,CZ+0.25, 2.6,0.7,0.6, mat(0x222228));
+const pcScreen = textPanel(1.6,0.85, SX,FLOOR+1.75,CZ+0.2, Math.PI);
+const lobbyScreen = textPanel(1.2,1.4, SX+2.2,FLOOR+1.5,CZ-0.5, Math.PI+0.7);
+let typed = '', status = 'Type a code, press JOIN';
+const KEYS = '1234567890QWERTYUIOPASDFGHJKL-ZXCVBNM--';
+[...KEYS].forEach((k,i) => {
+  if (k==='-') return;
+  const col = i%10, row = Math.floor(i/10);
+  button(k, SX+0.6-col*0.13, FLOOR+1.18-row*0.13, CZ-0.08, () => { if (typed.length<8) typed+=k; beep(500); }, Math.PI, 0.11);
+});
+const wideKey = (label,x,colour,fn) => button(label, x,FLOOR+0.64,CZ-0.12, fn, Math.PI, 0.17, colour);
+wideKey('DEL', SX+0.45, '#863', () => { typed = typed.slice(0,-1); beep(300); });
+wideKey('JOIN', SX+0.2, '#283', () => { if (typed) joinRoom(typed); });
+wideKey('LEAVE', SX-0.05, '#a33', () => { leaveRoom(); status='Left the room'; });
+['#c33','#3a3','#36c'].forEach((colour,i) => {
+  button('RGB'[i]+'+', SX-0.82, FLOOR+1.18-i*0.17, CZ-0.08, () => {
+    save.col[i] = (save.col[i]+1)%10; persist(); applyColour(); beep(400+i*100);
+  }, Math.PI, 0.13, colour);
+});
+function screens(){
+  pcScreen.set(['ROOM CODE: '+(typed||'_'), status, 'You are '+myName, `COLOUR  R${save.col[0]} G${save.col[1]} B${save.col[2]}`], 40);
+  const names = [myName+' (you)', ...[...others.values()].map(o=>o.name)];
+  lobbyScreen.set(['IN THE LOBBY ('+names.length+')', ...names], 36);
+  coinText(); shopText();
+  wrist.set(['COINS '+save.coins, save.pack ? `BAG ${save.ores.length}/${BACKPACK_SIZE}` : 'NO BAG'], 100);
+}
+
+// ---------- sound ----------
+let audio;
+function beep(f){
+  try {
+    audio = audio || new AudioContext();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = f; g.gain.setValueAtTime(0.08, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime+0.12);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime+0.13);
+  } catch(e){}
+}
+
+// ---------- monkeys ----------
+const colourOf = c => new THREE.Color().setRGB(c[0]/9, c[1]/9, c[2]/9, THREE.SRGBColorSpace);
+function makeMonkey(){
+  const fur = mat(0xffffff), skin = mat(0x333333), eye = new THREE.MeshBasicMaterial({color:0xffffff});
+  const head = new THREE.Group(), body = new THREE.Group();
+  mesh(new THREE.SphereGeometry(0.17,16,12), fur, 0,0,0, head);
+  mesh(new THREE.SphereGeometry(0.11,12,10), skin, 0,-0.02,-0.09, head);
+  for (const s of [-1,1]){
+    mesh(new THREE.SphereGeometry(0.022), eye, s*0.045,0.02,-0.19, head);
+    mesh(new THREE.SphereGeometry(0.055), fur, s*0.17,0.04,0, head);
+  }
+  mesh(new THREE.SphereGeometry(0.22,16,12), fur, 0,0,0, body).scale.y = 1.2;
+  const bag = mesh(new THREE.BoxGeometry(0.28,0.34,0.16), mat(0x8a5a2b), 0,0,0.24, body);
+  const hands = [0,1].map(() => mesh(new THREE.SphereGeometry(0.08,12,10), fur));
+  const arms = [0,1].map(() => mesh(new THREE.CylinderGeometry(0.05,0.05,1,8), fur));
+  scene.add(head, body);
+  return {fur, head, body, bag, hands, arms};
+}
+const up = V(0,1,0);
+function placeArm(arm, a, b){
+  const d = b.clone().sub(a), len = d.length();
+  arm.position.copy(a).addScaledVector(d,0.5);
+  arm.scale.y = len;
+  if (len>0.001) arm.quaternion.setFromUnitVectors(up, d.divideScalar(len));
+}
+
+// ---------- my hands ----------
+const hands = [0,1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const h = {grip, side:i ? 'right':'left', src:null, pos:V(), last:V(), anchor:null, normal:V(), squeeze:false, ore:null};
+  grip.addEventListener('connected', e => { h.src = e.data; h.side = e.data.handedness; });
+  grip.addEventListener('disconnected', () => { h.src = null; h.anchor = null; });
+  h.mesh = mesh(new THREE.SphereGeometry(0.07,12,10), mat(0xffffff));
+  h.arm = mesh(new THREE.CylinderGeometry(0.04,0.04,1,8), h.mesh.material);
+  return h;
+});
+function applyColour(){ hands.forEach(h => h.mesh.material.color.copy(colourOf(save.col))); }
+applyColour();
+const wristHolder = new THREE.Group(); scene.add(wristHolder);
+const wrist = textPanel(0.14,0.08, 0,0.09,0.04, 0, wristHolder);
+wrist.mesh.rotation.x = -0.9;
+
+function makePick(){
+  const g = new THREE.Group();
+  const handle = mesh(new THREE.CylinderGeometry(0.022,0.022,0.6,8), wood, 0,0,-0.25, g);
+  handle.rotation.x = Math.PI/2;
+  mesh(new THREE.BoxGeometry(0.05,0.36,0.06), mat(0xb98a52), 0,0,-0.54, g);
+  scene.add(g); g.visible = false;
+  return {g, tip:V(), last:V()};
+}
+const pick = makePick();
+
+// ---------- movement (push off things with your hands) ----------
+const vel = V(), history = [];
+let wasTouching = false;
+const headPos = V();
+function collide(p, r){
+  let normal = null;
+  for (const c of colliders){ const n = c(p,r); if (n) normal = n; }
+  return normal;
+}
+function handTarget(h){
+  const raw = h.grip.getWorldPosition(V());
+  const shoulder = headPos.clone(); shoulder.y -= 0.25;
+  return raw.sub(shoulder).multiplyScalar(ARM_LENGTH).add(shoulder);
+}
+function move(dt){
+  camera.getWorldPosition(headPos);
+  const start = rig.position.clone();
+  const push = V(); let touching = 0;
+  if (!wasTouching) { vel.y -= 9.8*dt; rig.position.addScaledVector(vel,dt); headPos.add(rig.position).sub(start); }
+  rig.updateMatrixWorld(true);
+  for (const h of hands){
+    if (!h.src){ h.anchor = null; continue; }
+    const target = handTarget(h);
+    if (h.anchor){
+      const d = target.clone().sub(h.anchor);
+      if (d.dot(h.normal) > 0.004 || d.length() > 0.6) h.anchor = null;
+    }
+    if (!h.anchor){
+      // step from the last position so fast hands don't pass through things
+      const from = h.last.lengthSq() && h.last.distanceTo(target)<1 ? h.last : target;
+      for (let i=1;i<=4;i++){
+        const p = from.clone().lerp(target, i/4);
+        const n = collide(p, 0.07);
+        if (n){ h.anchor = p; h.normal.copy(n); if (vel.length()>2) beep(120); break; }
+      }
+    }
+    if (h.anchor){ push.add(h.anchor.clone().sub(target)); touching++; }
+    h.pos.copy(h.anchor || target);
+    h.last.copy(h.pos);
+  }
+  if (touching){
+    push.divideScalar(touching);
+    rig.position.add(push);
+    headPos.add(push);
+    history.push(rig.position.clone().sub(start).divideScalar(dt));
+    if (history.length>8) history.shift();
+    vel.set(0,0,0);
+  } else if (wasTouching && history.length){
+    vel.set(0,0,0); history.forEach(v => vel.add(v));
+    vel.multiplyScalar(JUMP_BOOST/history.length).clampLength(0,MAX_SPEED);
+    history.length = 0;
+  }
+  wasTouching = touching>0;
+  // head and body must not go through things
+  for (const [offset,r] of [[0,0.16],[-0.45,0.22]]){
+    const p = headPos.clone(); p.y += offset;
+    const before = p.clone();
+    const n = collide(p,r);
+    if (n){
+      const fix = p.sub(before);
+      rig.position.add(fix); headPos.add(fix);
+      const into = vel.dot(n);
+      if (into<0) vel.addScaledVector(n,-into);
+      if (n.y>0.5){ const f = Math.max(0,1-6*dt); vel.x*=f; vel.z*=f; }
+    }
+  }
+  if (rig.position.y < -20){ rig.position.set(0,0,8); vel.set(0,0,0); }
+  rig.updateMatrixWorld(true);
+}
+
+// ---------- grabbing, mining, selling ----------
+let pourWait = 0;
+function play(dt, now){
+  pick.g.visible = false;
+  let picker = null;
+  for (const h of hands){
+    const squeeze = !!h.src?.gamepad?.buttons[1]?.pressed;
+    const started = squeeze && !h.squeeze;
+    h.squeeze = squeeze;
+    if (!h.src) continue;
+    if (started && !h.ore){
+      const o = ores.find(o => !o.held && o.m.position.distanceTo(h.pos) < o.s+0.22);
+      if (o){
+        if (save.pack && save.ores.length<BACKPACK_SIZE){ save.ores.push(o.big?1:0); removeOre(o); persist(); beep(740); }
+        else { o.held = h; h.ore = o; beep(600); }
+      }
+    }
+    if (h.ore){
+      if (squeeze) h.ore.m.position.copy(h.pos);
+      else { h.ore.held = null; h.ore.vel.set(0,0,0); h.ore = null; }
+    } else if (squeeze && save.pick && (!picker || h.side==='right')) picker = h;
+  }
+  if (picker){
+    pick.g.visible = true;
+    pick.g.position.copy(picker.pos);
+    picker.grip.getWorldQuaternion(pick.g.quaternion);
+    pick.g.updateMatrixWorld(true);
+    pick.tip.set(0,0,-0.54).applyMatrix4(pick.g.matrixWorld);
+    // swing speed is measured relative to your body
+    const local = pick.tip.clone().sub(rig.position);
+    const speed = pick.last.lengthSq() ? local.distanceTo(pick.last)/dt : 0;
+    pick.last.copy(local);
+    for (const n of nodes){
+      if (n.hp>0 && now>n.cool && speed>1.2 && pick.tip.distanceTo(n.g.position)<0.75){
+        n.cool = now+0.4; n.hp--; beep(220+n.hp*60);
+        n.g.scale.setScalar(0.75+n.hp*0.083);
+        picker.src.gamepad.hapticActuators?.[0]?.pulse(0.8,60);
+        if (n.hp===0){
+          n.g.visible = false; n.respawn = now+12;
+          spawnOre(n.g.position, Math.random()<0.5, n.colour);
+        }
+      }
+    }
+  } else pick.last.set(0,0,0);
+  for (const n of nodes) if (n.hp===0 && now>n.respawn){ n.hp=3; n.g.visible=true; n.g.scale.setScalar(1); }
+
+  for (const o of [...ores]){
+    if (o.held) continue;
+    o.vel.y -= 9.8*dt;
+    o.m.position.addScaledVector(o.vel,dt);
+    const s = shredders.find(s => Math.hypot(o.m.position.x-s.mouth.x, o.m.position.z-s.mouth.z)<0.45 && Math.abs(o.m.position.y-s.mouth.y)<0.3);
+    if (s){ s.spin = 1; sell(o.big); removeOre(o); continue; }
+    const n = collide(o.m.position, o.s);
+    if (n){ const into = o.vel.dot(n); if (into<0) o.vel.addScaledVector(n,-into); o.vel.multiplyScalar(0.85); }
+  }
+  // hold your hand over a shredder to empty the backpack
+  pourWait -= dt;
+  for (const s of shredders){
+    if (pourWait<=0 && save.ores.length && hands.some(h => h.src && h.pos.distanceTo(s.mouth)<0.55)){
+      pourWait = 0.2; s.spin = 1; sell(save.ores.pop());
+    }
+    if (s.spin>0){ s.spin -= dt; s.rollers[0].rotation.x += dt*15; s.rollers[1].rotation.x -= dt*15; }
+  }
+  // touch buttons
+  for (const h of hands){
+    if (!h.src) continue;
+    let best = null, bestD = 1e9;
+    for (const b of buttons){
+      const d = b.pos.distanceTo(h.pos);
+      if (d < b.size*0.5+0.05 && d < bestD){ best = b; bestD = d; }
+    }
+    if (best && best!==h.button && now>(h.buttonCool||0)){ h.buttonCool = now+0.25; best.action(); }
+    h.button = best;
+  }
+}
+
+// ---------- playing with friends ----------
+let peer = null, hostConn = null, isHost = false, attempt = 0;
+const conns = [], others = new Map();
+function removeOther(id){
+  const o = others.get(id); if (!o) return;
+  scene.remove(o.head, o.body, ...o.hands, ...o.arms);
+  others.delete(id);
+}
+function leaveRoom(){
+  attempt++;
+  if (peer) peer.destroy();
+  peer = hostConn = null; isHost = false; conns.length = 0;
+  [...others.keys()].forEach(removeOther);
+}
+function joinRoom(code){
+  leaveRoom();
+  if (!window.Peer){ status = 'Online play could not load'; return; }
+  const mine = attempt, roomId = 'monkeymines-v1-'+code;
+  status = 'Joining '+code+'...';
+  // try to be the host; if the room already exists, join it
+  peer = new Peer(roomId);
+  peer.on('open', () => { if (mine!==attempt) return; isHost = true; status = 'In room '+code; });
+  peer.on('connection', c => {
+    if (conns.length>=9){ c.on('open', () => c.close()); return; }
+    c.on('open', () => conns.push(c));
+    c.on('data', d => {
+      if (!d || mine!==attempt) return;
+      d.id = c.peer; receive(d);
+      conns.forEach(o => { if (o!==c && o.open) o.send(d); });
+    });
+    c.on('close', () => { const i = conns.indexOf(c); if (i>=0) conns.splice(i,1); removeOther(c.peer); });
+  });
+  peer.on('error', err => {
+    if (mine!==attempt) return;
+    if (err.type!=='unavailable-id'){ status = 'Could not connect, try again'; return; }
+    peer.destroy();
+    peer = new Peer();
+    peer.on('open', () => {
+      if (mine!==attempt) return;
+      hostConn = peer.connect(roomId);
+      hostConn.on('open', () => { status = 'In room '+code; });
+      hostConn.on('data', d => { if (mine===attempt && d) receive(d); });
+      hostConn.on('close', () => { if (mine===attempt){ leaveRoom(); status = 'Host left, press JOIN'; } });
+    });
+    peer.on('error', () => { if (mine===attempt) status = 'Could not connect, try again'; });
+  });
+}
+const nums = (a,n) => Array.isArray(a) && a.length===n && a.every(Number.isFinite);
+function receive(d){
+  if (typeof d.id!=='string' || !nums(d.h,7) || !nums(d.l,3) || !nums(d.r,3) || !nums(d.c,3)) return;
+  let o = others.get(d.id);
+  if (!o){ o = makeMonkey(); others.set(d.id,o); beep(950); }
+  o.name = String(d.n).slice(0,12);
+  o.seen = performance.now();
+  o.fur.color.copy(colourOf(d.c));
+  o.head.position.fromArray(d.h); o.head.quaternion.fromArray(d.h,3);
+  o.body.position.copy(o.head.position); o.body.position.y -= 0.38;
+  o.body.rotation.y = new THREE.Euler().setFromQuaternion(o.head.quaternion,'YXZ').y;
+  o.bag.visible = !!d.b;
+  [d.l,d.r].forEach((p,i) => {
+    o.hands[i].position.fromArray(p);
+    placeArm(o.arms[i], o.body.position, o.hands[i].position);
+  });
+}
+let sendWait = 0;
+function network(dt){
+  for (const [id,o] of others) if (performance.now()-o.seen>8000) removeOther(id);
+  sendWait -= dt;
+  if (sendWait>0 || !peer) return;
+  sendWait = 1/15;
+  const q = camera.getWorldQuaternion(new THREE.Quaternion());
+  const [l,r] = ['left','right'].map(s => (hands.find(h=>h.side===s)||hands[0]).pos.toArray());
+  const d = {id:peer.id, n:myName, c:save.col, b:save.pack, h:[...headPos.toArray(), ...q.toArray()], l, r};
+  if (isHost) conns.forEach(c => { if (c.open) c.send(d); });
+  else if (hostConn?.open) hostConn.send(d);
+}
+
+// ---------- main loop ----------
+const clock = new THREE.Clock();
+let now = 0, screenWait = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.033) || 0.016;
+  now += dt;
+  if (renderer.xr.isPresenting){
+    move(dt);
+    play(dt, now);
+    const shoulder = headPos.clone(); shoulder.y -= 0.3;
+    for (const h of hands){
+      h.mesh.visible = h.arm.visible = !!h.src;
+      h.mesh.position.copy(h.pos);
+      placeArm(h.arm, shoulder, h.pos);
+      if (h.side==='left' && h.src){ wristHolder.position.copy(h.pos); h.grip.getWorldQuaternion(wristHolder.quaternion); }
+    }
+  }
+  network(dt);
+  screenWait -= dt;
+  if (screenWait<=0){ screenWait = 0.2; screens(); }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
